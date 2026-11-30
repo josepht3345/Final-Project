@@ -9,12 +9,12 @@
 #include <string.h>
 #include <stdlib.h>
 #include "esp_http_server.h"
-
 #include "esp_mac.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
+#include "esp_netif.h"
 
 
 #include "driver/gpio.h"
@@ -65,7 +65,39 @@ SemaphoreHandle_t Step3Sem;
 adc_oneshot_unit_handle_t puzzletask1;
 
 static const char *TAG = "wifi softAP";
-
+//website 
+static const char http_index_hml[] = 
+"<!DOCTYPE html><html><head><meta charset='UTF-8'>"
+"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+"<title>Home Page</title><style>"
+"*{margin:0;padding:0;box-sizing:border-box}"
+"body{background:#D4DCE2}"
+".header{width:100%;padding:10px 0;background:#04254D;text-align:center}"
+".header h1{color:#fff;font-size:28px}"
+".btn{margin-top:.5%;background:#d041fb;width:48%;border:none;color:#fff;padding:25px 0;font-size:16px}"
+"#numBox{width:100%;font-size:32px;text-align:center}"
+"</style></head><body>"
+"<div class='header'><h1 id='title'>Unlock the Puzzle Box</h1></div>"
+"<input type='text' id='numBox' maxlength='3' readonly>"
+"<div id='keypad'></div>"
+"<script>"
+"var MAX_DIGITS=3,b=document.getElementById('numBox'),k=document.getElementById('keypad');"
+"function mk(v,f){var e=document.createElement('input');e.type='button';e.className='btn';e.value=v;e.onclick=f;k.appendChild(e)}"
+"for(let i=0;i<10;i++)mk(i,()=>addDigit(i));"
+"mk('Clear',clearbox);"
+"mk('Send',sendRequest);"
+"function addDigit(d){if(b.value.length<MAX_DIGITS)b.value+=d}"
+"function clearbox(){b.value=''}"
+"function sendRequest(){"
+"if(b.value==='')return;"
+"fetch('/send?value='+b.value)"
+".then(r=>r.text())"
+".then(res=>{"
+"if(res==='correct'){document.getElementById('title').innerText='Answer 4 Trivia Questions'}"
+"clearbox()"
+"});"
+"}"
+"</script></body></html>";
 
 static void wifi_event_handler(void* arg, esp_event_base_t event_base,
 int32_t event_id, void* event_data) {
@@ -81,10 +113,11 @@ int32_t event_id, void* event_data) {
 
 void wifi_init_softap()
 {
+    //esp_error_check aborts and reboots if calls fail
 	ESP_ERROR_CHECK(esp_netif_init());
 	    ESP_ERROR_CHECK(esp_event_loop_create_default());
 	    esp_netif_create_default_wifi_ap();
-
+        //default settings
 	    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
 	    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
 
@@ -104,9 +137,11 @@ void wifi_init_softap()
                                     .authmode = WIFI_AUTH_WPA_WPA2_PSK
                                     },
                                 };
+    //if theres no password -> which i wont set -> set as open 
     if (strlen(EXAMPLE_ESP_WIFI_PASS) == 0) {
         wifi_config.ap.authmode = WIFI_AUTH_OPEN; // set authenication as open
     }
+    //router mode
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP)); //set wifi as access point
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wifi_config)); //set wifi to configuration
     ESP_ERROR_CHECK(esp_wifi_start()); //start wifi
@@ -114,7 +149,42 @@ void wifi_init_softap()
     EXAMPLE_ESP_WIFI_SSID, EXAMPLE_ESP_WIFI_PASS);
 }
 
+//req is browser requests --> how we send replys 
 
+static esp_err_t index_handler(httpd_req_t *req) {
+    //render as webpage 
+    httpd_resp_set_type(req, "text/html");
+    return httpd_resp_send(req, http_index_hml, HTTPD_RESP_USE_STRLEN);
+}
+static esp_err_t send_handler(httpd_req_t *req) {
+char query[32]; //recieves everything after ? 
+char val[8];    //receives values
+const char *reply = "wrong"; //defualt response 
+//if theres a string and a value otherwise return wrong
+if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+    httpd_query_key_value(query, "value", val, sizeof(val)) == ESP_OK) {
+    int guess = atoi (val);
+
+    if (g_password !=0 && guess == g_password) {
+        reply = "correct";
+        xSemaphoreGive(Step3Sem); //wake up task 3 when code == g_password
+    }
+}
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_sendstr(req,reply);
+}
+
+static void start_webserver(void) {
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    httpd_handle_t server = NULL; 
+    if (httpd_start(&server, &config) == ESP_OK) {
+        httpd_uri_t index_uri = { .uri = "/", .method = HTTP_GET, .handler = index_handler };
+        httpd_uri_t send_uri = { .uri = "/send", .method = HTTP_GET, .handler = send_handler };
+
+        httpd_register_uri_handler(server, &index_uri); 
+        httpd_register_uri_handler(server, &send_uri);
+    }
+}
 
 
 
@@ -291,12 +361,13 @@ void P_STEP2 (void *pvParameters) {
     int CODE1 = password/100;
     int CODE2 = (password%100 - password%10)/10;
     int CODE3 = password%10;
-
+    
     //need to make a random number generator after 10 seconds
     if (xSemaphoreTake(Step2Sem,portMAX_DELAY) == pdTRUE) {
         for(int i = 0; i < (sizeof(all_leds)/ sizeof(all_leds[0])); i++) {
             gpio_set_level(all_leds[i], 0);
     }
+    g_password = password;
     printf("%d, %d, %d, %d\n",password,CODE1,CODE2,CODE3);
     
     for (int i = 0; i < 3; i++) {
@@ -337,7 +408,10 @@ void P_STEP2 (void *pvParameters) {
 }
 
 void P_STEP3(void *pvParameters) {
-    vTaskDelete(NULL);
+    if (xSemaphoreTake(Step3Sem, portMAX_DELAY) == pdTRUE) {
+        vTaskDelete(NULL);    
+    }
+  
 }
 
 
@@ -349,6 +423,7 @@ void app_main (void)
     Step3Sem = xSemaphoreCreateBinary();
     nvs_flash_init();
     wifi_init_softap();
+    start_webserver();
 
     int_setup();
     periphinit();
