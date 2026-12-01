@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <stdbool.h>
+#include <stdint.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -53,7 +54,8 @@
 #define RX_PIN 16
 #define UART_NUM UART_NUM_2 //using RX2 TX2
 #define LOOPBACK_TEST 0
-
+#define RSA_N 3233
+#define RSA_E 23 //rsa z = 3120 GCD(3120,23) = 1
 
 
 
@@ -164,6 +166,23 @@ static const char *questions[] = {
 
 static const int answers[3] = {365, 115, 404}; //4th answer transmitted over UART
 
+
+static uint32_t modpow(uint32_t base, uint32_t exp, uint32_t mod) {
+    uint64_t result = 1;
+    uint64_t b = base % mod;
+    while (exp > 0) {
+        if (exp & 1) result = (result * b) % mod;
+        b = (b * b) % mod; 
+        exp >>= 1;
+    }
+    return (uint32_t) result;
+}
+
+static uint32_t encrypt_num(uint32_t num) {
+    return modpow(num, RSA_E, RSA_N);
+}
+
+
 void uart_init (void) {
     const uart_config_t uart_config = {
         .baud_rate = 115200,
@@ -272,10 +291,10 @@ static esp_err_t answer_handler(httpd_req_t *req) {
         else {
             uart_flush_input(UART_NUM);
             char msg[16];
+            uint32_t cipher = encrypt_num((uint32_t)atoi(val));
             //pushing val as a string into msg / len is length of buffer
-            int len = snprintf(msg, sizeof(msg), "%s\n", val); 
+            int len = snprintf(msg, sizeof(msg), "%lu\n", (unsigned long)cipher); 
             uart_write_bytes(UART_NUM, msg, len);
-       
 
         #if LOOPBACK_TEST
             uart_wait_tx_done(UART_NUM, pdMS_TO_TICKS(100));   // let "911\n" finish sending
@@ -311,6 +330,7 @@ if (g_stage >= 4) {
 }
     return httpd_resp_sendstr(req, questions[g_stage]);
 }
+
 
 static void start_webserver(void) {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
@@ -555,20 +575,19 @@ void P_STEP3(void *pvParameters) {
         vTaskDelete(NULL);    
     }
   
-
-
 void app_main (void) 
 {
-
+   
     Step1Sem = xSemaphoreCreateBinary();
     Step2Sem = xSemaphoreCreateBinary();
     Step3Sem = xSemaphoreCreateBinary();
+    periphinit();
     nvs_flash_init();
     wifi_init_softap();
     start_webserver();
     uart_init();
     int_setup();
-    periphinit();
+  
     xTaskCreate(&P_STEP1, "Puzzle Step 1", 4096, NULL, 5, NULL);
     xTaskCreate(&P_STEP2, "Puzzle Step 2", 4096, NULL, 5, NULL);
     xTaskCreate(&P_STEP3, "Puzzle Step 3", 4096, NULL, 5, NULL);
