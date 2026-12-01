@@ -17,6 +17,11 @@
 #include "esp_netif.h"
 
 
+//headers for UART
+#include "driver/uart_vfs.h"
+#include "driver/uart.h"
+
+
 #include "driver/gpio.h"
 #include "rom/gpio.h"
 #include "driver/ledc.h"
@@ -44,13 +49,26 @@
 #define fast_blink 50
 #define threshold 100
 #define release_threshold 50
+#define TX_PIN 17
+#define RX_PIN 16
+#define UART_NUM UART_NUM_2 //using RX2 TX2
+#define LOOPBACK_TEST 0
+
+
+
+
+//UART BUFFER SIZE
+static const int RX_BUF_SIZE = 128;
+
 //LEDS BLINK FROM 50ms to 1000ms
 static volatile TickType_t lastTime1 = 0;  //debounce protection
 static int all_leds[] = {LED1,LED2,LED3,TEMPOLED};
-volatile int g_password = 0;
-//global flags
-bool synced = false; //is task 1 synchronized? 
 
+//global flags
+volatile bool g_unlocked = false; //if true -> website has been unlocked
+volatile int g_password = 0;    // will == a random 3 digit number between 100-800
+volatile int g_stage = 0; //4 stages 4 questions 
+bool synced = false; //is task 1 synchronized? 
 
 //SSID, PASS, and MAX Connections 
 #define EXAMPLE_ESP_WIFI_SSID "Puzzle Box" //Name of the wifi or Hotspot
@@ -66,38 +84,99 @@ adc_oneshot_unit_handle_t puzzletask1;
 
 static const char *TAG = "wifi softAP";
 //website 
-static const char http_index_hml[] = 
+static const char http_index_hml[] =
 "<!DOCTYPE html><html><head><meta charset='UTF-8'>"
-"<meta name='viewport' content='width=device-width,initial-scale=1'>"
-"<title>Home Page</title><style>"
-"*{margin:0;padding:0;box-sizing:border-box}"
-"body{background:#D4DCE2}"
-".header{width:100%;padding:10px 0;background:#04254D;text-align:center}"
-".header h1{color:#fff;font-size:28px}"
-".btn{margin-top:.5%;background:#d041fb;width:48%;border:none;color:#fff;padding:25px 0;font-size:16px}"
-"#numBox{width:100%;font-size:32px;text-align:center}"
+"<meta name='viewport' content='width=device-width, initial-scale=1.0'>"
+"<title>Home Page</title>"
+"<style>"
+"*{margin:0;padding:0}"
+"body{background-color:#D4DCE2}"
+".header{width:100%;height:55px;color:white;background-color:#04254D;padding:0;text-align:center}"
+".header h1{color:white;vertical-align:center;font-size:42px}"
+".btn{margin:0;margin-top:.5%;background-color:#d041fb;width:48%;border:none;color:white;padding:25px 38px;text-align:center;text-decoration:none;font-size:16px}"
 "</style></head><body>"
 "<div class='header'><h1 id='title'>Unlock the Puzzle Box</h1></div>"
+"<div id='question'></div>"
+"<div id='keypad'>"
+"<input class='btn' id='btn0' type='button' value='0' onclick='addDigit(0)'>"
+"<input class='btn' id='btn1' type='button' value='1' onclick='addDigit(1)'>"
+"<input class='btn' id='btn2' type='button' value='2' onclick='addDigit(2)'>"
+"<input class='btn' id='btn3' type='button' value='3' onclick='addDigit(3)'>"
+"<input class='btn' id='btn4' type='button' value='4' onclick='addDigit(4)'>"
+"<input class='btn' id='btn5' type='button' value='5' onclick='addDigit(5)'>"
+"<input class='btn' id='btn6' type='button' value='6' onclick='addDigit(6)'>"
+"<input class='btn' id='btn7' type='button' value='7' onclick='addDigit(7)'>"
+"<input class='btn' id='btn8' type='button' value='8' onclick='addDigit(8)'>"
+"<input class='btn' id='btn9' type='button' value='9' onclick='addDigit(9)'>"
+"<input class='btn' id='clear' type='button' value='Clear' onclick='clearbox()'>"
+"<input class='btn' id='send' type='button' value='Send' onclick='sendRequest()'>"
 "<input type='text' id='numBox' maxlength='3' readonly>"
-"<div id='keypad'></div>"
+"</div>"
 "<script>"
-"var MAX_DIGITS=3,b=document.getElementById('numBox'),k=document.getElementById('keypad');"
-"function mk(v,f){var e=document.createElement('input');e.type='button';e.className='btn';e.value=v;e.onclick=f;k.appendChild(e)}"
-"for(let i=0;i<10;i++)mk(i,()=>addDigit(i));"
-"mk('Clear',clearbox);"
-"mk('Send',sendRequest);"
-"function addDigit(d){if(b.value.length<MAX_DIGITS)b.value+=d}"
-"function clearbox(){b.value=''}"
+"var MAX_DIGITS=3;"
+"var mode='locked';"
+"var stage=0;"
+"function addDigit(d){"
+"var textbox=document.getElementById('numBox');"
+"if(textbox.value.length>=MAX_DIGITS){return;}"
+"textbox.value=textbox.value+d;"
+"}"
+"function clearbox(){document.getElementById('numBox').value='';}"
+"function loadQuestion(){"
+"fetch('/question')"
+".then(function(r){return r.text();})"
+".then(function(text){"
+"document.getElementById('question').innerText=(text==='done')?'All Done':text;"
+"});"
+"}"
 "function sendRequest(){"
-"if(b.value==='')return;"
-"fetch('/send?value='+b.value)"
-".then(r=>r.text())"
-".then(res=>{"
-"if(res==='correct'){document.getElementById('title').innerText='Answer 4 Trivia Questions'}"
-"clearbox()"
+"var boxvalue=document.getElementById('numBox').value;"
+"if(boxvalue===''||mode==='done'){return;}"
+"var url=(mode==='locked')?'/send?value='+boxvalue:'/answer?value='+boxvalue;"
+"fetch(url)"
+".then(function(r){return r.text();})"
+".then(function(res){"
+"if(res==='correct'){"
+"if(mode==='locked'){"
+"mode='trivia';"
+"document.getElementById('title').innerText='Answer 4 Trivia Questions';"
+"}else if(mode==='trivia'){"
+"stage++;"
+"if(stage===3){"
+"mode='transmit';"
+"document.getElementById('send').value='Transmit';"
+"}"
+"}else{"
+"mode='done';"
+"}"
+"loadQuestion();"
+"}"
+"clearbox();"
 "});"
 "}"
 "</script></body></html>";
+
+static const char *questions[] = {
+"How many days in a year?",
+"What fictional element caused a zombie apocalypse?",
+"Error [???] Not Found?",
+"Never Forget?"};
+
+static const int answers[3] = {365, 115, 404}; //4th answer transmitted over UART
+
+void uart_init (void) {
+    const uart_config_t uart_config = {
+        .baud_rate = 115200,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+    uart_driver_install(UART_NUM, RX_BUF_SIZE * 2, 0,0,NULL,0);
+    uart_param_config(UART_NUM, &uart_config);
+    uart_set_pin(UART_NUM, TX_PIN, RX_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+}
 
 static void wifi_event_handler(void* arg, esp_event_base_t event_base,
 int32_t event_id, void* event_data) {
@@ -156,6 +235,8 @@ static esp_err_t index_handler(httpd_req_t *req) {
     httpd_resp_set_type(req, "text/html");
     return httpd_resp_send(req, http_index_hml, HTTPD_RESP_USE_STRLEN);
 }
+
+//handler for send button
 static esp_err_t send_handler(httpd_req_t *req) {
 char query[32]; //recieves everything after ? 
 char val[8];    //receives values
@@ -167,11 +248,68 @@ if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
 
     if (g_password !=0 && guess == g_password) {
         reply = "correct";
-        xSemaphoreGive(Step3Sem); //wake up task 3 when code == g_password
+        g_unlocked = true;
+        
     }
 }
     httpd_resp_set_type(req, "text/plain");
     return httpd_resp_sendstr(req,reply);
+}
+
+static esp_err_t answer_handler(httpd_req_t *req) {
+    char query[32]; char val[8]; const char *reply = "wrong"; //default 
+    if (g_unlocked && g_stage < 4 &&
+        httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+        httpd_query_key_value(query, "value", val, sizeof(val)) == ESP_OK) {
+            
+            if (g_stage < 3) {
+
+            if (atoi(val) == answers[g_stage]) {
+                reply = "correct";
+                g_stage++; //increments the stage if correct
+            }
+        }
+        else {
+            uart_flush_input(UART_NUM);
+            char msg[16];
+            //pushing val as a string into msg / len is length of buffer
+            int len = snprintf(msg, sizeof(msg), "%s\n", val); 
+            uart_write_bytes(UART_NUM, msg, len);
+       
+
+        #if LOOPBACK_TEST
+            uart_wait_tx_done(UART_NUM, pdMS_TO_TICKS(100));   // let "911\n" finish sending
+            uart_flush_input(UART_NUM);                        // discard the echo of our own message
+            if (atoi(val) == 911) {                            // pretend to be ESP2
+                uart_write_bytes(UART_NUM, "Y", 1);            // this loops back into our RX
+            }
+        #endif
+
+            uint8_t c = 0; //holds response of the second ESP32
+            if (uart_read_bytes(UART_NUM, &c, 1, pdMS_TO_TICKS(1500)) == 1 && c == 'Y') {
+                reply = "correct";
+                g_stage++;
+                xSemaphoreGive(Step3Sem);
+            }
+            }
+        }
+        httpd_resp_set_type(req, "text/plain");
+        return httpd_resp_sendstr(req,reply);
+}
+
+static esp_err_t question_handler(httpd_req_t *req) {
+if (!g_unlocked) {
+    return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "locked");
+
+}
+httpd_resp_set_type(req, "text/plain");
+if (g_stage >= 4) {
+
+    return httpd_resp_sendstr(req, "done");
+
+    
+}
+    return httpd_resp_sendstr(req, questions[g_stage]);
 }
 
 static void start_webserver(void) {
@@ -180,13 +318,14 @@ static void start_webserver(void) {
     if (httpd_start(&server, &config) == ESP_OK) {
         httpd_uri_t index_uri = { .uri = "/", .method = HTTP_GET, .handler = index_handler };
         httpd_uri_t send_uri = { .uri = "/send", .method = HTTP_GET, .handler = send_handler };
-
+        httpd_uri_t question_uri = {.uri = "/question", .method = HTTP_GET, .handler = question_handler };
+        httpd_uri_t answer_uri = {.uri = "/answer", .method = HTTP_GET, .handler = answer_handler };
         httpd_register_uri_handler(server, &index_uri); 
         httpd_register_uri_handler(server, &send_uri);
+        httpd_register_uri_handler(server, &answer_uri);
+        httpd_register_uri_handler(server, &question_uri);
     }
 }
-
-
 
 static void IRAM_ATTR B_Handler (void* arg) {
     uint32_t gpio_num = (uint32_t) arg;
@@ -244,7 +383,7 @@ void periphinit (void) {
     ledc_timer_config(&servo_lock);
     //LEDC Channel
     //for duty cycle remember  -> 1/50hz = 20ms , 16 bit resolution = 2^16 = 65536 -> 0-65535, 1ms = 5% = ~3277 -> 1ms duty cycle should point the servo to the left 
-    ledc_channel_config_t servo_conf = {.gpio_num = SERVOPIN, .speed_mode = LEDC_HIGH_SPEED_MODE, .channel = 0, .duty = 3277*(.6), .hpoint = 0 }; 
+    ledc_channel_config_t servo_conf = {.gpio_num = SERVOPIN, .speed_mode = LEDC_HIGH_SPEED_MODE, .channel = 0, .duty = S_LOCKED, .hpoint = 0 }; 
     // *.60 percent -> unlocked, * 1.5 percent -> locked 
     ledc_channel_config(&servo_conf);
 }
@@ -259,7 +398,7 @@ int random_num (void) {
     return random_gen;
 }
 //should take a semaphore, that step 2 of the puzzle wants, but wont be released until the lights are synced
-
+//sync the pots (complete)
 void P_STEP1 (void *pvParameters) {
     int leds[3] = {LED3, LED2, LED1};
     int cap_pot1, cap_pot2, cap_pot3;
@@ -355,7 +494,7 @@ void P_STEP1 (void *pvParameters) {
     }
     
 }
-
+//unlock the website (complete)
 void P_STEP2 (void *pvParameters) {
     int password = random_num();
     int CODE1 = password/100;
@@ -406,13 +545,16 @@ void P_STEP2 (void *pvParameters) {
 }   
 
 }
-
+//trivia step (complete)
 void P_STEP3(void *pvParameters) {
     if (xSemaphoreTake(Step3Sem, portMAX_DELAY) == pdTRUE) {
+    printf("Made it to the last task\n");
+    ledc_set_duty(LEDC_HIGH_SPEED_MODE, LEDC_CHANNEL_0, (uint32_t)S_UNLOCKED);
+    ledc_update_duty(LEDC_HIGH_SPEED_MODE, 0);
+        }
         vTaskDelete(NULL);    
     }
   
-}
 
 
 void app_main (void) 
@@ -424,13 +566,13 @@ void app_main (void)
     nvs_flash_init();
     wifi_init_softap();
     start_webserver();
-
+    uart_init();
     int_setup();
     periphinit();
     xTaskCreate(&P_STEP1, "Puzzle Step 1", 4096, NULL, 5, NULL);
     xTaskCreate(&P_STEP2, "Puzzle Step 2", 4096, NULL, 5, NULL);
     xTaskCreate(&P_STEP3, "Puzzle Step 3", 4096, NULL, 5, NULL);
- 
+
     /**TEST ADC
     int cap_pot1, cap_pot2, cap_pot3;
     while (1) {
