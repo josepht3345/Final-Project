@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Puzzle Box</title>
+<style>
+  :root { color-scheme: dark; font: 100% system-ui, sans-serif; color: #f3f3ee; background: #18201f; }
+  body { margin: 0 auto; max-width: 30rem; padding: 1.5rem; }
+  header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
+  h1 { font-size: 1.5rem; }
+  #timer, #cipher { font-variant-numeric: tabular-nums; }
+  #timer { color: #ffd380; font-weight: bold; }
+  section { background: #26332f; padding: 1.2rem; border-radius: .75rem; }
+  h2 { margin: 0; }
+  p { line-height: 1.5; }
+  label { display: block; margin: .75rem 0; }
+  input { box-sizing: border-box; display: block; width: 100%; padding: .55rem; font: inherit; }
+  button { padding: .75rem .35rem; font: inherit; border: 1px solid #9fb5a7; border-radius: .4rem; cursor: pointer; }
+  #keypad { display: grid; grid-template-columns: repeat(3, 1fr); gap: .4rem; }
+  #rsaDetails summary { cursor: pointer; }
+  #decrypt { margin: 0 0 .5rem; }
+  #result { min-height: 1.5em; }
+</style>
+</head>
+<body>
+<header><h1>Puzzle Box</h1><span id="timer" aria-label="Time remaining">--:--</span></header>
+<section>
+  <h2 id="stage">Connecting</h2>
+  <p id="instructions">Opening the puzzle portal.</p>
+  <div id="rsaDetails" hidden>
+    <p>Public key <strong id="publicKey"></strong><br>Ciphertext <strong id="cipher"></strong></p>
+    <p><strong>1. Find the private exponent.</strong> This is the number that reverses the encryption. Open the key hint if you need help finding it, then enter it in the first box.</p>
+    <details>
+      <summary>Show the key hint</summary>
+      <p>Start with the primes 61 and 53. Subtract 1 from each. Multiply the results to get 60 × 52 = 3120.</p>
+      <p>We need a number that, when multiplied by 17, leaves a remainder of 1 after division by 3120. Since 17 × 2753 = 15 × 3120 + 1, the private exponent is <strong>2753</strong>.</p>
+    </details>
+  </div>
+  <form id="answerForm" hidden>
+    <label id="keyLabel" hidden>Private exponent
+      <input id="key" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="4" autocomplete="off">
+    </label>
+    <div id="decryptTools" hidden>
+      <p><strong>2. Decode the clue.</strong> Use your private exponent to decrypt the ciphertext. The calculator raises the ciphertext to that power and keeps the remainder after division by <em>n</em>.</p>
+      <button id="decrypt" type="button">Decrypt with this exponent</button>
+      <div id="decryptResult" role="status"></div>
+      <p><strong>3. Submit the answer.</strong> Type the decoded number below, then press Submit. The decoded number tells you how many bits wide an ESP32 CPU register is.</p>
+    </div>
+    <label><span id="numberLabel">LED code</span>
+      <input id="number" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="3" required autocomplete="off">
+    </label>
+    <div id="keypad" aria-label="Keypad"></div>
+  </form>
+  <p id="result" role="status"></p>
+</section>
+<script>
+"use strict";
+const get = id => document.getElementById(id);
+const form = get("answerForm"), key = get("key"), number = get("number");
+const stages = [
+  ["Match the tempo", "Match the three blinking LEDs to the reference LED. Then press the hidden button."],
+  ["Find the light sensor", "Shine a light on the sensor and hold it there."],
+  ["Enter the joystick sequence", "Tilt and click once per direction: Up, Right, Left."],
+  ["Watch the LEDs", "Count the flashes on each LED, starting with LED 1."],
+  ["Enter the LED code", "Enter the three counts in order. Press the hidden button to replay them."],
+  ["Decode the final clue", "The ciphertext is the scrambled answer. Use the steps below to decode it and unlock the box."],
+  ["Releasing the latch", "Wait for the servo."],
+  ["Box unlocked", "Open the lid."],
+  ["Time expired", "Reset the ESP32 to start again."],
+];
+let stage = -1, activeInput = number, sending = false, networkNote = "", submitted = "";
+let ciphertext = 0, modulus = 0;
+key.addEventListener("focus", () => activeInput = key);
+number.addEventListener("focus", () => activeInput = number);
+
+get("decrypt").addEventListener("click", () => {
+  const exponent = Number(key.value);
+  const result = get("decryptResult");
+  if (!/^[0-9]+$/.test(key.value) || exponent < 1 || exponent >= modulus) {
+    result.textContent = "Enter a private exponent between 1 and " + (modulus - 1) + ".";
+    key.focus();
+    return;
+  }
+  // Reduce after each multiply so the full power never needs to be stored.
+  let decoded = 1;
+  for (let i = 0; i < exponent; i++) {
+    decoded = (decoded * ciphertext) % modulus;
+  }
+  result.textContent = "Decoded number: " + decoded;
+  number.focus();
+});
+
+key.addEventListener("input", () => get("decryptResult").textContent = "");
+
+for (const label of ["1","2","3","4","5","6","7","8","9","Clear","0","Submit"]) {
+  const button = document.createElement("button");
+  button.textContent = label;
+  button.type = label === "Submit" ? "submit" : "button";
+  if (label !== "Submit") {
+    button.onclick = () => {
+      if (label === "Clear") activeInput.value = "";
+      else if (activeInput.value.length < activeInput.maxLength) activeInput.value += label;
+      if (activeInput === key) get("decryptResult").textContent = "";
+      activeInput.focus();
+    };
+  }
+  get("keypad").append(button);
+}
+
+form.addEventListener("submit", async event => {
+  event.preventDefault();
+  if (sending || (stage !== 4 && stage !== 5)) return;
+  sending = true;
+  networkNote = "";
+  submitted = "Checking the submission.";
+  get("result").textContent = submitted;
+  try {
+    const rsa = stage === 5;
+    const response = await fetch(rsa ? "/rsa" : "/code", {
+      method: "POST", body: rsa ? key.value + "," + number.value : number.value
+    });
+    if (!response.ok) {
+      networkNote = await response.text();
+      get("result").textContent = networkNote;
+    }
+  } catch {
+    networkNote = "Connection lost. Rejoin the Puzzle Box Wi-Fi.";
+  } finally {
+    submitted = "";
+    sending = false;
+  }
+});
+
+async function refresh() {
+  try {
+    const response = await fetch("/status", {cache: "no-store"});
+    if (!response.ok) throw Error("Status unavailable");
+    const state = await response.json();
+    ciphertext = state.cipher;
+    modulus = state.keyN;
+    const minutes = Math.floor(state.seconds / 60);
+    get("timer").textContent = String(minutes).padStart(2, "0") + ":" +
+      String(state.seconds % 60).padStart(2, "0");
+    if (stage !== state.stage) {
+      stage = state.stage;
+      networkNote = "";
+      const rsa = stage === 5;
+      get("stage").textContent = stages[stage][0];
+      get("rsaDetails").hidden = !rsa;
+      get("decryptTools").hidden = !rsa;
+      get("decryptResult").textContent = "";
+      get("publicKey").textContent = "n = " + state.keyN + ", e = " + state.keyE;
+      get("cipher").textContent = state.cipher;
+      form.hidden = stage !== 4 && !rsa;
+      key.required = rsa;
+      get("keyLabel").hidden = !rsa;
+      get("numberLabel").textContent = rsa ? "Decrypted answer" : "LED code";
+      number.maxLength = rsa ? 4 : 3;
+      number.value = key.value = "";
+      activeInput = rsa ? key : number;
+    }
+    const progress = stage === 2 ? " " + state.steps + " of 3 accepted." : "";
+    get("instructions").textContent = stages[stage][1] + progress;
+    get("result").textContent = networkNote || submitted || state.feedback;
+  } catch {
+    get("result").textContent = "Connection lost. Rejoin the Puzzle Box Wi-Fi.";
+  } finally {
+    setTimeout(refresh, 700);
+  }
+}
+refresh();
+</script>
+</body>
+</html>

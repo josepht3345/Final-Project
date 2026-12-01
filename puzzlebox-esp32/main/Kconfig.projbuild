@@ -1,0 +1,48 @@
+menu "Puzzle Box"
+    choice PUZZLE_ROLE
+        prompt "Board role"
+        default PUZZLE_STANDALONE
+
+        config PUZZLE_STANDALONE
+            bool "Standalone controller and verifier"
+        config PUZZLE_CONTROLLER_UART
+            bool "Controller with a UART verifier"
+        config PUZZLE_VERIFIER
+            bool "UART verifier and LCD"
+    endchoice
+
+    config PUZZLE_BENCH_TEST
+        bool "One-board bench test (temporary image)"
+        depends on PUZZLE_CONTROLLER_UART || PUZZLE_VERIFIER
+        default n
+        help
+            On the controller, run the normal game with the verifier running
+            locally. On the verifier, check LCD, protocol, and optional UART
+            loopback at startup, then start the normal verifier receive loop.
+
+    config PUZZLE_INVERT_X
+        bool "Invert joystick X"
+        depends on !PUZZLE_VERIFIER
+
+    config PUZZLE_INVERT_Y
+        bool "Invert joystick Y"
+        depends on !PUZZLE_VERIFIER
+
+    choice PUZZLE_LCD_BUS
+        prompt "LCD interface"
+        default PUZZLE_LCD_PARALLEL
+        depends on !PUZZLE_CONTROLLER_UART
+
+        config PUZZLE_LCD_PARALLEL
+            bool "1602A 16-pin parallel LCD (write-only 4-bit)"
+
+        config PUZZLE_LCD_I2C
+            bool "HD44780 LCD with PCF8574 I2C backpack"
+    endchoice
+
+    config PUZZLE_LCD_ADDRESS
+        hex "PCF8574 LCD backpack I2C address"
+        range 0x08 0x77
+        default 0x27
+        depends on PUZZLE_LCD_I2C
+endmenu
